@@ -18,13 +18,24 @@ pub enum FilterMode {
 
 /// Filters H.264 Annex-B NAL units by type.
 pub fn filter_h264_annexb(data: &[u8], mode: FilterMode, nal_types: &[u8]) -> Vec<u8> {
+    let mut mask = 0u32;
+    for &t in nal_types {
+        if t < 32 {
+            mask |= 1u32 << t;
+        }
+    }
     let mut out = Vec::with_capacity(data.len());
     for nal in iter_annexb_nals(data) {
         if nal.is_empty() {
             continue;
         }
         let nal_type = nal[0] & 0x1F;
-        if should_keep(nal_type, mode, nal_types) {
+        let matched = (mask & (1u32 << nal_type)) != 0;
+        let keep = match mode {
+            FilterMode::Keep => matched,
+            FilterMode::Drop => !matched,
+        };
+        if keep {
             out.extend_from_slice(&START_CODE_4);
             out.extend_from_slice(nal);
         }
@@ -44,13 +55,24 @@ pub fn filter_h264_avcc(
 
 /// Filters HEVC Annex-B NAL units by type.
 pub fn filter_hevc_annexb(data: &[u8], mode: FilterMode, nal_types: &[u8]) -> Vec<u8> {
+    let mut mask = 0u64;
+    for &t in nal_types {
+        if t < 64 {
+            mask |= 1u64 << t;
+        }
+    }
     let mut out = Vec::with_capacity(data.len());
     for nal in iter_annexb_nals(data) {
         if nal.len() < 2 {
             continue;
         }
         let nal_type = (nal[0] >> 1) & 0x3F;
-        if should_keep(nal_type, mode, nal_types) {
+        let matched = (mask & (1u64 << nal_type)) != 0;
+        let keep = match mode {
+            FilterMode::Keep => matched,
+            FilterMode::Drop => !matched,
+        };
+        if keep {
             out.extend_from_slice(&START_CODE_4);
             out.extend_from_slice(nal);
         }

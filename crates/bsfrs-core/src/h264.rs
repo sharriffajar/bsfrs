@@ -224,6 +224,25 @@ impl AvcDecoderConfig {
         if total > MAX_EXTRADATA_SIZE {
             return Err(BsfError::SizeLimitExceeded);
         }
+        if let Some(ext) = &self.high_profile_ext {
+            if ext.sps_ext.len() > 255 {
+                return Err(BsfError::InvalidData(
+                    "avcC supports at most 255 SPS ext units",
+                ));
+            }
+            total = total.checked_add(4).ok_or(BsfError::SizeLimitExceeded)?;
+            for unit in &ext.sps_ext {
+                if unit.len() > u16::MAX as usize {
+                    return Err(BsfError::InvalidData("avcC SPS ext length out of range"));
+                }
+                total = total
+                    .checked_add(2 + unit.len())
+                    .ok_or(BsfError::SizeLimitExceeded)?;
+            }
+            if total > MAX_EXTRADATA_SIZE {
+                return Err(BsfError::SizeLimitExceeded);
+            }
+        }
 
         let mut out = Vec::with_capacity(total);
         out.push(1);
@@ -242,19 +261,11 @@ impl AvcDecoderConfig {
             out.extend_from_slice(unit);
         }
         if let Some(ext) = &self.high_profile_ext {
-            if ext.sps_ext.len() > 255 {
-                return Err(BsfError::InvalidData(
-                    "avcC supports at most 255 SPS ext units",
-                ));
-            }
             out.push(0xFC | (ext.chroma_format & 0x03));
             out.push(0xF8 | (ext.bit_depth_luma_minus8 & 0x07));
             out.push(0xF8 | (ext.bit_depth_chroma_minus8 & 0x07));
             out.push(ext.sps_ext.len() as u8);
             for unit in &ext.sps_ext {
-                if unit.len() > u16::MAX as usize {
-                    return Err(BsfError::InvalidData("avcC SPS ext length out of range"));
-                }
                 out.extend_from_slice(&(unit.len() as u16).to_be_bytes());
                 out.extend_from_slice(unit);
             }
@@ -383,33 +394,25 @@ impl H264Mp4ToAnnexB {
             pos = end;
 
             let nal_type = nal[0] & 0x1F;
+            let mut inject_before_nal = false;
             match nal_type {
                 NAL_SPS => {
                     self.sps_seen = true;
                     pending_param_injection = false;
-                    out.extend_from_slice(&START_CODE_4);
-                    out.extend_from_slice(nal);
-                    continue;
                 }
                 NAL_PPS => {
                     self.pps_seen = true;
                     pending_param_injection = false;
-                    out.extend_from_slice(&START_CODE_4);
-                    out.extend_from_slice(nal);
-                    continue;
                 }
                 NAL_AUD => {
-                    out.extend_from_slice(&START_CODE_4);
-                    out.extend_from_slice(nal);
                     if self.new_idr && !self.sps_seen && !self.pps_seen {
                         pending_param_injection = true;
                     }
-                    continue;
                 }
                 NAL_IDR_SLICE => {
                     if (self.new_idr && !self.sps_seen && !self.pps_seen) || pending_param_injection
                     {
-                        out.extend_from_slice(&self.param_sets_annexb);
+                        inject_before_nal = true;
                         pending_param_injection = false;
                     }
                     self.new_idr = false;
@@ -423,26 +426,29 @@ impl H264Mp4ToAnnexB {
                     self.pps_seen = false;
                 }
                 _ => {
-                    if pending_param_injection {
-                        out.extend_from_slice(&self.param_sets_annexb);
-                        pending_param_injection = false;
-                    }
+                    // Keep pending_param_injection intact across SEI/prefix/filler so
+                    // parameter sets are only injected if an IDR slice follows.
                 }
             }
 
+            let extra_len = if inject_before_nal {
+                self.param_sets_annexb.len()
+            } else {
+                0
+            };
             if out
                 .len()
-                .checked_add(4 + nal.len())
+                .checked_add(extra_len)
+                .and_then(|n| n.checked_add(4 + nal.len()))
                 .map_or(true, |n| n > MAX_PACKET_SIZE)
             {
                 return Err(BsfError::SizeLimitExceeded);
             }
+            if inject_before_nal {
+                out.extend_from_slice(&self.param_sets_annexb);
+            }
             out.extend_from_slice(&START_CODE_4);
             out.extend_from_slice(nal);
-        }
-
-        if pending_param_injection && !self.param_sets_annexb.is_empty() {
-            out.extend_from_slice(&self.param_sets_annexb);
         }
 
         Ok(out)
@@ -537,36 +543,39 @@ pub fn h264_annexb_to_avcc_packet(
 
 /// Returns an iterator over raw NAL unit slices (without start codes) in an Annex-B stream.
 pub fn iter_annexb_nals(data: &[u8]) -> AnnexBNalIter<'_> {
-    AnnexBNalIter { data, pos: 0 }
+    AnnexBNalIter {
+        data,
+        next_start: find_start_code(data, 0),
+    }
 }
 
 /// Zero-copy iterator over Annex-B NAL units.
 pub struct AnnexBNalIter<'a> {
     data: &'a [u8],
-    pos: usize,
+    next_start: Option<(usize, usize)>,
 }
 
 impl<'a> Iterator for AnnexBNalIter<'a> {
     type Item = &'a [u8];
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let (start_pos, start_len) = find_start_code(self.data, self.pos)?;
+        let (start_pos, start_len) = self.next_start?;
         let nal_start = start_pos + start_len;
-        let nal_end = if let Some((next_pos, _)) = find_start_code(self.data, nal_start) {
-            next_pos
-        } else {
-            self.data.len()
+        let next = find_start_code(self.data, nal_start);
+        self.next_start = next;
+        let nal_end = match next {
+            Some((next_pos, _)) => next_pos,
+            None => {
+                // Trim trailing zero padding bytes at EOF.
+                let mut trimmed = self.data.len();
+                while trimmed > nal_start && self.data[trimmed - 1] == 0x00 {
+                    trimmed -= 1;
+                }
+                trimmed
+            }
         };
-        self.pos = nal_end;
-        // Trim trailing zero padding bytes that may belong to the next start code or EOF padding.
-        let mut trimmed_end = nal_end;
-        while trimmed_end > nal_start
-            && self.data[trimmed_end - 1] == 0x00
-            && nal_end == self.data.len()
-        {
-            trimmed_end -= 1;
-        }
-        Some(&self.data[nal_start..trimmed_end])
+        Some(&self.data[nal_start..nal_end])
     }
 }
 
@@ -636,18 +645,27 @@ pub fn inspect_h264_avcc(data: &[u8], length_size: u8) -> Result<Vec<H264NalInfo
     Ok(out)
 }
 
+#[inline]
 pub(crate) fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    let len = data.len();
     let mut i = from;
-    while i + 3 <= data.len() {
-        if data[i] == 0x00 && data[i + 1] == 0x00 {
-            if data[i + 2] == 0x01 {
+    // Boyer-Moore-style 3-byte skip on data[i + 2].
+    // Any Annex-B start code (00 00 01 or 00 00 00 01) requires data[i + 2] <= 1.
+    while i + 2 < len {
+        let b2 = data[i + 2];
+        if b2 > 1 {
+            i += 3;
+        } else if b2 == 1 {
+            if data[i] == 0x00 && data[i + 1] == 0x00 {
                 return Some((i, 3));
             }
-            if i + 3 < data.len() && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
+            i += 3;
+        } else {
+            if data[i] == 0x00 && data[i + 1] == 0x00 && i + 3 < len && data[i + 3] == 0x01 {
                 return Some((i, 4));
             }
+            i += if data[i + 1] == 0x00 { 1 } else { 2 };
         }
-        i += 1;
     }
     None
 }

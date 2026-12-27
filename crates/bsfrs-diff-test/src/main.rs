@@ -238,6 +238,66 @@ fn main() {
         h264_exact
     );
 
+    // 1b. H.264 B-frame clip parity + Annex-B -> MP4 -> Annex-B round-trip on real stream
+    let h264_bf_mp4 = dir.join("test_h264_bf.mp4");
+    let h264_bf_ff_annexb = dir.join("ff_h264_bf.h264");
+    run_cmd(
+        Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+            ])
+            .args([
+                "-c:v", "libx264", "-g", "15", "-bf", "3", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&h264_bf_mp4),
+    );
+    run_cmd(
+        Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-i"])
+            .arg(&h264_bf_mp4)
+            .args(["-c:v", "copy", "-bsf:v", "h264_mp4toannexb", "-f", "h264"])
+            .arg(&h264_bf_ff_annexb),
+    );
+    let bf_mp4_bytes = fs::read(&h264_bf_mp4).unwrap();
+    let bf_track = parse_mp4_video_track(&bf_mp4_bytes, b"avcC").expect("parse h264 bf mp4");
+    let bf_ff_bytes = fs::read(&h264_bf_ff_annexb).unwrap();
+    let mut bf_filter = H264Mp4ToAnnexB::new(&bf_track.extradata).expect("init H264Mp4ToAnnexB bf");
+    let mut bf_rs_bytes = Vec::with_capacity(bf_ff_bytes.len() + 4096);
+    for pkt in &bf_track.samples {
+        bf_rs_bytes.extend_from_slice(&bf_filter.filter_packet(pkt).expect("h264 bf filter"));
+    }
+    let bf_ff_nals: Vec<&[u8]> = iter_annexb_nals(&bf_ff_bytes).collect();
+    let bf_rs_nals: Vec<&[u8]> = iter_annexb_nals(&bf_rs_bytes).collect();
+    assert_eq!(
+        bf_ff_nals.len(),
+        bf_rs_nals.len(),
+        "H.264 B-frame NAL count mismatch"
+    );
+    for (i, (a, b)) in bf_ff_nals.iter().zip(bf_rs_nals.iter()).enumerate() {
+        assert_eq!(a, b, "H.264 B-frame NAL #{i} payload mismatch");
+    }
+    // Round-trip: Annex-B -> MP4 -> Annex-B
+    let (rt_avcc, rt_mp4) =
+        bsfrs_core::h264_annexb_to_mp4(&bf_rs_bytes, 4).expect("rt annexb->mp4");
+    let rt_back = bsfrs_core::h264_mp4toannexb_packet(&rt_avcc, &rt_mp4).expect("rt mp4->annexb");
+    assert_eq!(
+        rt_back, bf_rs_bytes,
+        "H.264 B-frame Annex-B round-trip mismatch"
+    );
+    let bf_info = inspect_h264_annexb(&bf_rs_bytes);
+    println!(
+        "H.264 B-fr:   PASS ({} samples, {} NALs, {} IDR, payload_match=100%, rt_exact=true)",
+        bf_track.samples.len(),
+        bf_rs_nals.len(),
+        bf_info.iter().filter(|n| n.is_idr).count(),
+    );
+
     // 2. HEVC MP4 -> Annex-B parity
     let hevc_mp4 = dir.join("test_hevc.mp4");
     let hevc_ff_annexb = dir.join("ff_hevc.hevc");
@@ -298,6 +358,67 @@ fn main() {
             h_info.iter().filter(|n| n.is_irap).count(),
             hff == hrs
         );
+
+        // 2b. HEVC B-frame clip parity
+        let hevc_bf_mp4 = dir.join("test_hevc_bf.mp4");
+        let hevc_bf_ff_annexb = dir.join("ff_hevc_bf.hevc");
+        let hevc_bf_gen = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+            ])
+            .args([
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error:keyint=15:bframes=3",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&hevc_bf_mp4)
+            .output()
+            .expect("spawn ffmpeg hevc bf");
+        if hevc_bf_gen.status.success() {
+            run_cmd(
+                Command::new("ffmpeg")
+                    .args(["-y", "-v", "error", "-i"])
+                    .arg(&hevc_bf_mp4)
+                    .args(["-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc"])
+                    .arg(&hevc_bf_ff_annexb),
+            );
+            let hbf_bytes = fs::read(&hevc_bf_mp4).unwrap();
+            let hbf_track = parse_mp4_video_track(&hbf_bytes, b"hvcC").expect("parse hevc bf mp4");
+            let hbf_ff = fs::read(&hevc_bf_ff_annexb).unwrap();
+            let mut hbf_filter =
+                HevcMp4ToAnnexB::new(&hbf_track.extradata).expect("init HevcMp4ToAnnexB bf");
+            let mut hbf_rs = Vec::with_capacity(hbf_ff.len() + 4096);
+            for pkt in &hbf_track.samples {
+                hbf_rs.extend_from_slice(&hbf_filter.filter_packet(pkt).expect("hevc bf filter"));
+            }
+            let hbf_ff_nals: Vec<&[u8]> = iter_annexb_nals(&hbf_ff).collect();
+            let hbf_rs_nals: Vec<&[u8]> = iter_annexb_nals(&hbf_rs).collect();
+            assert_eq!(
+                hbf_ff_nals.len(),
+                hbf_rs_nals.len(),
+                "HEVC B-frame NAL count mismatch"
+            );
+            for (i, (a, b)) in hbf_ff_nals.iter().zip(hbf_rs_nals.iter()).enumerate() {
+                assert_eq!(a, b, "HEVC B-frame NAL #{i} payload mismatch");
+            }
+            let hbf_info = inspect_hevc_annexb(&hbf_rs);
+            println!(
+                "HEVC B-fr:    PASS ({} samples, {} NALs, {} IRAP, payload_match=100%, exact_bytes={})",
+                hbf_track.samples.len(),
+                hbf_rs_nals.len(),
+                hbf_info.iter().filter(|n| n.is_irap).count(),
+                hbf_ff == hbf_rs
+            );
+        }
 
         // Benchmark HEVC mp4toannexb
         let iters = 200usize;

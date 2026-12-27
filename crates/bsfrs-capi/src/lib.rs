@@ -353,3 +353,161 @@ pub unsafe extern "C" fn bsfrs_filter_av1_obus(
     })
     .unwrap_or(BSFRS_ERR_PANIC)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capi_fuzz_malformed_inputs_40000_iterations() {
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let mut buf = Vec::with_capacity(200);
+        let mut extra = Vec::with_capacity(96);
+        let mut out = vec![0u8; 512];
+        let mut aux = vec![0u8; 512];
+        let types = [6u8, 9, 32, 33, 34, 15];
+
+        unsafe {
+            assert_eq!(
+                bsfrs_h264_mp4toannexb(
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                BSFRS_ERR_NULL
+            );
+            assert_eq!(bsfrs_count_h264_nals(std::ptr::null(), 0), BSFRS_ERR_NULL);
+            assert_eq!(bsfrs_count_hevc_nals(std::ptr::null(), 0), BSFRS_ERR_NULL);
+
+            for _ in 0..40_000 {
+                let blen = (next_u64() % 180) as usize;
+                let elen = (next_u64() % 80) as usize;
+                buf.clear();
+                extra.clear();
+                for _ in 0..blen {
+                    buf.push(next_u64() as u8);
+                }
+                for _ in 0..elen {
+                    extra.push(next_u64() as u8);
+                }
+                let len_size = match next_u64() % 4 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    _ => 3,
+                };
+                let mode = (next_u64() & 1) as u8;
+                let mut out_len = 0usize;
+                let mut aux_len = 0usize;
+
+                let rc = bsfrs_h264_mp4toannexb(
+                    extra.as_ptr(),
+                    extra.len(),
+                    buf.as_ptr(),
+                    buf.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_h264_annexbtomp4(
+                    buf.as_ptr(),
+                    buf.len(),
+                    len_size,
+                    aux.as_mut_ptr(),
+                    aux.len(),
+                    &mut aux_len,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_hevc_mp4toannexb(
+                    extra.as_ptr(),
+                    extra.len(),
+                    buf.as_ptr(),
+                    buf.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_aac_adtstoasc(
+                    buf.as_ptr(),
+                    buf.len(),
+                    aux.as_mut_ptr(),
+                    aux.len(),
+                    &mut aux_len,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_aac_asctoadts(
+                    extra.as_ptr(),
+                    extra.len(),
+                    buf.as_ptr(),
+                    buf.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                assert!(bsfrs_count_h264_nals(buf.as_ptr(), buf.len()) >= 0);
+                assert!(bsfrs_count_hevc_nals(buf.as_ptr(), buf.len()) >= 0);
+
+                let rc = bsfrs_filter_h264_annexb(
+                    buf.as_ptr(),
+                    buf.len(),
+                    mode,
+                    types.as_ptr(),
+                    types.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_filter_hevc_annexb(
+                    buf.as_ptr(),
+                    buf.len(),
+                    mode,
+                    types.as_ptr(),
+                    types.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+
+                let rc = bsfrs_filter_av1_obus(
+                    buf.as_ptr(),
+                    buf.len(),
+                    mode,
+                    types.as_ptr(),
+                    types.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                );
+                assert_ne!(rc, BSFRS_ERR_PANIC);
+            }
+        }
+    }
+}
