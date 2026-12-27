@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bsfrs studio</title>
+<style>
+  :root {
+    --bg: #070709;
+    --panel: #101014;
+    --border: #23232b;
+    --text: #e6e6eb;
+    --muted: #8b8b96;
+    --accent: #4f8cff;
+    --ok: #34d399;
+    --err: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    padding: 20px 28px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.04em; }
+  header span { color: var(--muted); font-size: 12px; }
+  main {
+    max-width: 960px;
+    margin: 28px auto;
+    padding: 0 20px;
+    display: grid;
+    gap: 16px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+  select, button, textarea {
+    background: #0b0b0e;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 12px;
+    font: inherit;
+    font-size: 13px;
+  }
+  button {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  button.secondary { background: #1a1a22; border-color: var(--border); color: var(--text); }
+  textarea { width: 100%; min-height: 110px; resize: vertical; }
+  pre {
+    margin: 0;
+    background: #050507;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    color: var(--ok);
+  }
+  .status { font-size: 12px; color: var(--muted); }
+  .status.ok { color: var(--ok); }
+  .status.err { color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>bsfrs studio</h1>
+  <span>pure-Rust WASM bitstream filter inspector</span>
+</header>
+<main>
+  <section class="card">
+    <div class="row">
+      <label for="op">Operation:</label>
+      <select id="op">
+        <option value="inspect_h264">Inspect H.264 Annex-B</option>
+        <option value="inspect_hevc">Inspect HEVC Annex-B</option>
+        <option value="inspect_av1">Inspect AV1 OBUs</option>
+        <option value="h264_strip">H.264 Drop SEI + AUD</option>
+        <option value="hevc_strip">HEVC Drop SEI + AUD</option>
+        <option value="av1_strip">AV1 Drop TD + Padding</option>
+        <option value="aac_adtstoasc">AAC ADTS to ASC</option>
+      </select>
+      <button id="sampleBtn" class="secondary" type="button">Load Sample</button>
+      <button id="runBtn" type="button">Run</button>
+      <span id="status" class="status">loading bsfrs_web.wasm...</span>
+    </div>
+    <textarea id="hexInput" spellcheck="false" placeholder="Paste hex bytes (spaces allowed)"></textarea>
+  </section>
+  <section class="card">
+    <pre id="output">Ready.</pre>
+  </section>
+</main>
+<script>
+const SAMPLES = {
+  inspect_h264: "00 00 00 01 09 F0 00 00 00 01 67 64 00 1F AC D9 00 00 00 01 68 EE 3C 80 00 00 00 01 65 88 84 21",
+  h264_strip:   "00 00 00 01 09 F0 00 00 00 01 06 05 00 00 00 01 65 88 84 21",
+  inspect_hevc: "00 00 00 01 40 01 0C 00 00 00 01 42 01 01 00 00 00 01 44 01 C1 00 00 00 01 26 01 AF",
+  hevc_strip:   "00 00 00 01 46 01 50 00 00 00 01 4E 01 05 00 00 00 01 26 01 AF",
+  inspect_av1:  "12 00 0A 02 AA BB 7A 01 00",
+  av1_strip:    "12 00 0A 02 AA BB 7A 01 00",
+  aac_adtstoasc:"FF F1 50 80 01 7F FC 21 10 05 00"
+};
+
+let wasm = null;
+const statusEl = document.getElementById("status");
+const opEl = document.getElementById("op");
+const inputEl = document.getElementById("hexInput");
+const outEl = document.getElementById("output");
+
+function parseHex(str) {
+  const clean = str.replace(/[^0-9a-fA-F]/g, "");
+  if (clean.length % 2 !== 0) throw new Error("Odd number of hex nibbles");
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+}
+
+async function init() {
+  try {
+    const resp = await fetch("bsfrs_web.wasm");
+    const mod = await WebAssembly.instantiateStreaming(resp, {});
+    wasm = mod.instance.exports;
+    statusEl.textContent = "ready";
+    statusEl.className = "status ok";
+    inputEl.value = SAMPLES[opEl.value];
+  } catch (err) {
+    statusEl.textContent = "wasm load failed: " + err.message;
+    statusEl.className = "status err";
+  }
+}
+
+document.getElementById("sampleBtn").addEventListener("click", () => {
+  inputEl.value = SAMPLES[opEl.value] || "";
+});
+
+document.getElementById("runBtn").addEventListener("click", () => {
+  if (!wasm) return;
+  try {
+    const bytes = parseHex(inputEl.value);
+    const inPtr = wasm.wasm_alloc(bytes.length);
+    new Uint8Array(wasm.memory.buffer, inPtr, bytes.length).set(bytes);
+    const op = opEl.value;
+    let outPtr = 0;
+    if (op === "inspect_h264") outPtr = wasm.wasm_inspect_h264(inPtr, bytes.length);
+    else if (op === "inspect_hevc") outPtr = wasm.wasm_inspect_hevc(inPtr, bytes.length);
+    else if (op === "inspect_av1") outPtr = wasm.wasm_inspect_av1(inPtr, bytes.length);
+    else if (op === "h264_strip") outPtr = wasm.wasm_h264_strip_sei_aud(inPtr, bytes.length);
+    else if (op === "hevc_strip") outPtr = wasm.wasm_hevc_strip_sei_aud(inPtr, bytes.length);
+    else if (op === "av1_strip") outPtr = wasm.wasm_av1_strip_td_pad(inPtr, bytes.length);
+    else if (op === "aac_adtstoasc") outPtr = wasm.wasm_aac_adtstoasc(inPtr, bytes.length);
+
+    const outLen = wasm.wasm_last_len();
+    const outBytes = new Uint8Array(wasm.memory.buffer, outPtr, outLen).slice();
+    wasm.wasm_free(inPtr, bytes.length);
+    wasm.wasm_free(outPtr, outLen);
+
+    if (op.startsWith("inspect_")) {
+      const text = new TextDecoder().decode(outBytes);
+      outEl.textContent = JSON.stringify(JSON.parse(text), null, 2);
+    } else if (op === "aac_adtstoasc" && outBytes.length > 0) {
+      const ascLen = outBytes[0];
+      const asc = outBytes.slice(1, 1 + ascLen);
+      const raw = outBytes.slice(1 + ascLen);
+      outEl.textContent = "ASC: " + toHex(asc) + "\nRAW (" + raw.length + " bytes): " + toHex(raw);
+    } else {
+      outEl.textContent = outBytes.length + " bytes:\n" + toHex(outBytes);
+    }
+  } catch (err) {
+    outEl.textContent = "Error: " + err.message;
+  }
+});
+
+init();
+</script>
+</body>
+</html>

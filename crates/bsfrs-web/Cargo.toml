@@ -1,0 +1,13 @@
+[package]
+name = "bsfrs-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minimal WebAssembly bindings for bsfrs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bsfrs-core = { path = "../bsfrs-core" }

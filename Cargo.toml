@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bsfrs-core",
+    "crates/bsfrs",
+    "crates/bsfrs-capi",
+    "crates/bsfrs-diff-test",
+    "crates/bsfrs-web",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.75"
+description = "Clean-room, zero-dependency pure-Rust Bitstream Filter engine"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,10 @@
+[package]
+name = "bsfrs-diff-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Real-corpus FFmpeg 6.1.1 parity tests and throughput benchmarks for bsfrs"
+
+[dependencies]
+bsfrs-core = { path = "../bsfrs-core" }

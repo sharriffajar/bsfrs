@@ -1,0 +1,9 @@
+[package]
+name = "bsfrs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Core zero-dependency pure-Rust bitstream filter engine"
+
+[dependencies]
